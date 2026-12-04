@@ -36,7 +36,7 @@ def write_ssh_terminal(path, sequence):
 def codex_terminal(directory):
     # The detached runner inherits the daemon's SSH environment. Find the
     # live foreground client in this workspace, including its Screen terminal.
-    terminals = set()
+    terminals_by_depth = {}
     for process in Path("/proc").iterdir():
         if not process.name.isdecimal():
             continue
@@ -57,12 +57,15 @@ def codex_terminal(directory):
             environment = (process / "environ").read_bytes().split(b"\0")
             if any(entry.startswith(b"SSH_CONNECTION=") for entry in environment):
                 in_screen = any(entry.startswith(b"STY=") and entry != b"STY=" for entry in environment)
-                terminals.add((device, in_screen))
+                depth = len(workspace.parts)
+                terminals_by_depth.setdefault(depth, set()).add((device, in_screen))
         except OSError:
             continue
 
-    if not terminals:
+    if not terminals_by_depth:
         raise ValueError("no SSH terminal found for this workspace. Run tt at the SSH shell prompt or use --ssh-tty.")
+    # Prefer the exact workspace or its nearest matching parent.
+    terminals = terminals_by_depth[max(terminals_by_depth)]
     if len(terminals) > 1:
         raise ValueError("multiple Codex SSH terminals match this workspace. Use --ssh-tty to select one.")
     return terminals.pop()
