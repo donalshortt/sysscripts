@@ -27,6 +27,7 @@ TOKEN_FILE = Path.home() / ".config" / "rgame" / "token"
 MESSAGE_LIMIT = 65536
 SYNC_TIMEOUT = 300
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RSYNC_PROGRESS = re.compile(r"^\s*[0-9,]+B?\s+(\d{1,3})%\s+(\S+/s)\s+([0-9:?]+)(?:\s|$)")
 SSH_TRANSPORT = (
     "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ClearAllForwardings=yes "
@@ -101,7 +102,39 @@ def request(operation, **fields):
                 print(file=sys.stderr, flush=True)
     if not reply.get("ok"):
         raise RuntimeError(reply.get("error", "The desktop launcher rejected the request."))
-    return reply["message"]
+    return reply
+
+
+def validate_game_environment(environment):
+    if not isinstance(environment, dict):
+        raise ValueError("Invalid game environment.")
+    for name, value in environment.items():
+        if not isinstance(name, str) or not ENV_NAME.fullmatch(name):
+            raise ValueError(f"Invalid game environment variable name: {name!r}.")
+        if name in {"BEVY_ASSET_ROOT", "LD_LIBRARY_PATH"}:
+            raise ValueError(f"rgame sets {name} to the transferred bundle.")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"Invalid value for game environment variable {name}.")
+
+
+def game_environment(settings):
+    environment = {}
+    for setting in settings:
+        name, separator, value = setting.partition("=")
+        if not separator:
+            if name not in os.environ:
+                raise ValueError(f"{name!r} is unset. Set it first or use --env NAME=VALUE.")
+            value = os.environ[name]
+        environment[name] = value
+    validate_game_environment(environment)
+    return environment
+
+
+def check_launcher(environment):
+    reply = request("check")
+    if environment and not reply.get("game_environment"):
+        raise RuntimeError("Update rgame.py on the desktop to forward game environment flags.")
+    print(reply["message"], flush=True)
 
 
 @contextlib.contextmanager
@@ -114,10 +147,9 @@ def cache_lock(path):
         yield
 
 
-def build_and_launch(arguments):
+def build_and_launch(arguments, environment):
     from rgame_bundle import build_bundle
 
-    print(request("check"), flush=True)
     project = Path(subprocess.check_output(
         ["git", "rev-parse", "--show-toplevel"], text=True,
     ).strip())
@@ -134,7 +166,9 @@ def build_and_launch(arguments):
         staged.rename(published)
         try:
             print("Build ready. Pulling it to your desktop…", flush=True)
-            print(request("launch", build=build_id, uid=os.getuid(), arguments=arguments))
+            reply = request("launch", build=build_id, uid=os.getuid(), arguments=arguments,
+                            environment=environment)
+            print(reply["message"])
         finally:
             shutil.rmtree(published)
 
@@ -189,7 +223,7 @@ def transfer_bundle(command, report):
     report(100, "Complete")
 
 
-def start_game(bundle, unit, arguments):
+def start_game(bundle, unit, arguments, game_env):
     environment = {**os.environ, "LC_ALL": "C", "LD_LIBRARY_PATH": str(bundle / "lib")}
     if not (bundle / "assets").is_dir():
         raise RuntimeError("The transferred bundle is missing its assets.")
@@ -206,6 +240,7 @@ def start_game(bundle, unit, arguments):
         "--expand-environment=no",
         f"--unit={unit}", f"--working-directory={bundle}",
         f"--setenv=BEVY_ASSET_ROOT={bundle}", f"--setenv=LD_LIBRARY_PATH={bundle / 'lib'}",
+        *(f"--setenv={name}={value}" for name, value in game_env.items()),
         "--", str(executable), *arguments,
     ], timeout=20)
 
@@ -222,7 +257,7 @@ def prune_completed(bundles, current):
             shutil.rmtree(previous)
 
 
-def pull_and_launch(build_id, source_uid, arguments, report=None):
+def pull_and_launch(build_id, source_uid, arguments, environment, report=None):
     bundles = private_bundle_root() / "local"
     bundles.mkdir(mode=0o700, exist_ok=True)
     newest = bundles / "current"
@@ -242,7 +277,7 @@ def pull_and_launch(build_id, source_uid, arguments, report=None):
             transfer_bundle(sync, report)
             staged.rename(destination)
             try:
-                start_game(destination, unit, arguments)
+                start_game(destination, unit, arguments, environment)
             except Exception:
                 shutil.rmtree(destination)
                 raise
@@ -267,7 +302,8 @@ def serve():
             if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
                 raise RuntimeError("The desktop launcher needs a logged-in graphical session.")
             if message.get("operation") == "check":
-                result = "Desktop launcher is ready."
+                send(connection, {"ok": True, "message": "Desktop launcher is ready.", "game_environment": True})
+                return
             elif message.get("operation") == "launch":
                 build_id = message.get("build")
                 source_uid = message.get("uid")
@@ -280,11 +316,13 @@ def serve():
                     not isinstance(argument, str) or "\0" in argument for argument in arguments
                 ):
                     raise ValueError("Invalid game arguments.")
+                environment = message.get("environment", {})
+                validate_game_environment(environment)
                 report = None
                 if message.get("progress") is True:
                     def report(percent, status):
                         send(connection, {"progress": [percent, status]})
-                result = pull_and_launch(build_id, source_uid, arguments, report)
+                result = pull_and_launch(build_id, source_uid, arguments, environment, report)
             else:
                 raise ValueError("Unknown rgame operation.")
             send(connection, {"ok": True, "message": result})
@@ -302,16 +340,18 @@ def main():
         epilog="Set RGAME_BIN to select a Cargo binary. Pass game arguments after --.",
     )
     parser.add_argument("--check", action="store_true", help="check the desktop connection")
+    parser.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]",
+                        help="set a desktop game variable or forward its local value (repeatable)")
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help="arguments for the game")
     options = parser.parse_args()
     arguments = options.arguments
     if arguments and arguments[0] == "--":
         arguments = arguments[1:]
     try:
-        if options.check:
-            print(request("check"))
-        else:
-            build_and_launch(arguments)
+        environment = game_environment(options.env)
+        check_launcher(environment)
+        if not options.check:
+            build_and_launch(arguments, environment)
     except KeyboardInterrupt:
         print("rgame: cancelled.", file=sys.stderr)
         return 130
