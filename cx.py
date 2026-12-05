@@ -3,8 +3,10 @@
 
 Codex 0.164 removed the worktrees feature switch, so resume --last now
 includes sibling worktrees. Read its local index and resume an explicit ID.
+Apply the configured model and effort when resuming a chat.
 Use cx --dry-run to print the command without opening a chat.
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -24,10 +26,7 @@ def workspace_root(cwd=None):
     return Path(result.stdout.rstrip("\n")).resolve() if result.returncode == 0 else directory
 
 
-def sqlite_directory():
-    config_directory = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
-    config_path = config_directory / "config.toml"
-    config = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
+def sqlite_directory(config_directory, config):
     return Path(os.environ.get("CODEX_SQLITE_HOME") or config.get("sqlite_home") or config_directory).expanduser().resolve()
 
 
@@ -63,12 +62,27 @@ def main(arguments=None):
         arguments.pop(0)
     try:
         workspace = workspace_root()
-        session_id = select_session(sqlite_directory(), workspace)
+        config_directory = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+        config_path = config_directory / "config.toml"
+        config = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
+        session_id = select_session(sqlite_directory(config_directory, config), workspace)
     except (OSError, sqlite3.Error, tomllib.TOMLDecodeError) as error:
         print(f"cx: could not select a saved chat: {error}", file=sys.stderr)
         return 1
     command = ["codex", "--yolo", "-C", str(workspace)]
     if session_id:
+        options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+        has_alternate_config = any(
+            argument in ("--profile", "--oss", "--local-provider", "--remote")
+            or argument.startswith(("-p", "--profile=", "--local-provider=", "--remote="))
+            for argument in options
+        )
+        if not has_alternate_config:
+            # Model-related launch flags make Codex use the configured settings on resume.
+            for key in ("model", "model_reasoning_effort"):
+                if key in config:
+                    value = json.dumps(config[key], ensure_ascii=False)
+                    command.extend(["--config", f"{key}={value}"])
         command += ["resume", session_id]
     command += arguments
     if dry_run:
