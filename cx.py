@@ -3,7 +3,7 @@
 
 Codex 0.164 removed the worktrees feature switch, so resume --last now
 includes sibling worktrees. Read its local index and resume an explicit ID.
-Apply the configured model and effort when resuming a chat.
+Apply the configured model and effort when starting a new chat.
 Use cx --dry-run to print the command without opening a chat.
 """
 import json
@@ -71,6 +71,8 @@ def main(arguments=None):
         return 1
     command = ["codex", "--yolo", "-C", str(workspace)]
     if session_id:
+        command += ["resume", session_id]
+    else:
         options = arguments[:arguments.index("--")] if "--" in arguments else arguments
         has_alternate_config = any(
             argument in ("--profile", "--oss", "--local-provider", "--remote")
@@ -78,12 +80,10 @@ def main(arguments=None):
             for argument in options
         )
         if not has_alternate_config:
-            # Model-related launch flags make Codex use the configured settings on resume.
             for key in ("model", "model_reasoning_effort"):
                 if key in config:
                     value = json.dumps(config[key], ensure_ascii=False)
                     command.extend(["--config", f"{key}={value}"])
-        command += ["resume", session_id]
     command += arguments
     if dry_run:
         print(shlex.join(command))
